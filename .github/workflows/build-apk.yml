@@ -1,0 +1,1797 @@
+name: Build APK
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create app files
+        run: |
+          mkdir -p app/src/main/java/com/example/counter app/src/main/res/xml app/src/main/res/values
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "FloatingCounter"
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.example.counter'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.example.counter'
+                  minSdk 23
+                  targetSdk 34
+                  versionCode 9
+                  versionName '2.1'
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <application android:label="Ellery"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:launchMode="singleTop">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <activity android:name=".NameActivity" android:exported="false"
+                      android:theme="@style/TransparentWindow"
+                      android:excludeFromRecents="true"
+                      android:taskAffinity="" />
+                  <service android:name=".CounterService" android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="Ellery floating counter" />
+                  </service>
+                  <service android:name=".CounterAccessibility" android:exported="true"
+                      android:label="Ellery volume buttons"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_service" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/xml/accessibility_service.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagRequestFilterKeyEvents"
+              android:canRequestFilterKeyEvents="true"
+              android:description="@string/accessibility_description"
+              android:notificationTimeout="100" />
+          EOF
+
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="accessibility_description">Lets Ellery use your volume buttons to add and subtract. It only reads the volume buttons.</string>
+              <style name="TransparentWindow" parent="android:Theme.Material.NoActionBar">
+                  <item name="android:windowIsTranslucent">true</item>
+                  <item name="android:windowBackground">@android:color/transparent</item>
+                  <item name="android:windowAnimationStyle">@null</item>
+              </style>
+          </resources>
+          EOF
+
+          cat > app/src/main/java/com/example/counter/MainActivity.java <<'EOF'
+          package com.example.counter;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.app.DatePickerDialog;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.Switch;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.text.SimpleDateFormat;
+          import java.util.ArrayList;
+          import java.util.Calendar;
+          import java.util.Date;
+          import java.util.Iterator;
+          import java.util.LinkedHashMap;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.Map;
+
+          public class MainActivity extends Activity {
+              private static final int MATCH = LinearLayout.LayoutParams.MATCH_PARENT;
+              private static final int WRAP = LinearLayout.LayoutParams.WRAP_CONTENT;
+              private static final int REQ_CSV = 1, REQ_BACKUP = 2, REQ_RESTORE = 3;
+              private static final int CARD = Color.rgb(28, 28, 30);
+              private static final int PILL = Color.rgb(58, 58, 60);
+              private static final int SUB = Color.rgb(150, 150, 155);
+
+              private LinearLayout page;
+              private SharedPreferences prefs;
+              private float density;
+              private int accentColor;
+              private int filter; // 0 all, 1 today, 2 yesterday, 3 picked day
+              private long pickedDay;
+              private String pendingText;
+              private final SimpleDateFormat dateFormat =
+                      new SimpleDateFormat("MMM d, yyyy  h:mm a", Locale.getDefault());
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  prefs = getSharedPreferences("counter", MODE_PRIVATE);
+                  density = getResources().getDisplayMetrics().density;
+                  getWindow().setStatusBarColor(Color.BLACK);
+                  getWindow().setNavigationBarColor(Color.BLACK);
+
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.setBackgroundColor(Color.BLACK);
+                  page = new LinearLayout(this);
+                  page.setOrientation(LinearLayout.VERTICAL);
+                  page.setPadding(dp(16), dp(28), dp(16), dp(32));
+                  scroll.addView(page);
+                  setContentView(scroll);
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  build();
+              }
+
+              // ---------- page ----------
+
+              private void build() {
+                  page.removeAllViews();
+                  int[] accents = {Color.rgb(26, 127, 224), Color.rgb(46, 170, 110), Color.rgb(240, 140, 40),
+                          Color.rgb(235, 90, 150), Color.rgb(150, 100, 235)};
+                  accentColor = accents[Math.max(0, Math.min(4, prefs.getInt("accent", 0)))];
+
+                  TextView title = text("Ellery", 28, Color.WHITE);
+                  title.setTypeface(null, Typeface.BOLD);
+                  page.addView(title);
+                  page.addView(text("Your saves, counters and settings", 14, SUB));
+
+                  LinearLayout top = new LinearLayout(this);
+                  Button start = pill("Show floating counter", accentColor, Color.WHITE, 46);
+                  start.setOnClickListener(v -> startCounter());
+                  Button stop = pill("Close counter", PILL, Color.WHITE, 46);
+                  stop.setOnClickListener(v -> stopService(new Intent(this, CounterService.class)));
+                  top.addView(start, wlp(46));
+                  top.addView(stop, wlp(46));
+                  LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(MATCH, WRAP);
+                  tp.topMargin = dp(16);
+                  page.addView(top, tp);
+
+                  buildCounters();
+                  buildSettings();
+                  buildSaves();
+              }
+
+              private void buildCounters() {
+                  page.addView(heading("Counters"));
+                  LinearLayout card = card();
+                  for (int i = 0; i < 3; i++) {
+                      final int index = i;
+                      final String name = prefs.getString("n" + i, "Count " + (i + 1));
+                      int value = prefs.getInt("c" + i, i == 0 ? prefs.getInt("count", 0) : 0);
+                      LinearLayout row = new LinearLayout(this);
+                      row.setGravity(Gravity.CENTER_VERTICAL);
+                      row.addView(text(name, 16, Color.WHITE), new LinearLayout.LayoutParams(0, WRAP, 1f));
+                      row.addView(text(String.valueOf(value), 22, accentColor));
+                      Button rename = pill("Rename", PILL, Color.WHITE, 34);
+                      rename.setOnClickListener(v -> askCounterName(index, name));
+                      LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(dp(84), dp(34));
+                      rp.leftMargin = dp(12);
+                      row.addView(rename, rp);
+                      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, WRAP);
+                      if (i > 0) lp.topMargin = dp(10);
+                      card.addView(row, lp);
+                  }
+                  page.addView(card);
+              }
+
+              private void buildSettings() {
+                  page.addView(heading("Settings"));
+                  LinearLayout card = card();
+
+                  card.addView(text("Theme", 15, Color.WHITE));
+                  LinearLayout themes = new LinearLayout(this);
+                  String[] themeNames = {"Black", "Glass dark", "Glass light"};
+                  int theme = prefs.getInt("theme", 0);
+                  for (int i = 0; i < 3; i++) {
+                      final int value = i;
+                      Button b = pill(themeNames[i], i == theme ? accentColor : PILL, Color.WHITE, 36);
+                      b.setOnClickListener(v -> {
+                          prefs.edit().putInt("theme", value).apply();
+                          build();
+                      });
+                      themes.addView(b, wlp(36));
+                  }
+                  card.addView(themes, rowLp(8));
+
+                  card.addView(text("Color", 15, Color.WHITE), rowLp(14));
+                  LinearLayout colors = new LinearLayout(this);
+                  int[] accents = {Color.rgb(26, 127, 224), Color.rgb(46, 170, 110), Color.rgb(240, 140, 40),
+                          Color.rgb(235, 90, 150), Color.rgb(150, 100, 235)};
+                  int selected = prefs.getInt("accent", 0);
+                  for (int i = 0; i < 5; i++) {
+                      final int value = i;
+                      View dot = new View(this);
+                      GradientDrawable shape = new GradientDrawable();
+                      shape.setShape(GradientDrawable.OVAL);
+                      shape.setColor(accents[i]);
+                      if (i == selected) shape.setStroke(dp(3), Color.WHITE);
+                      dot.setBackground(shape);
+                      dot.setOnClickListener(v -> {
+                          prefs.edit().putInt("accent", value).apply();
+                          build();
+                      });
+                      LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(36), dp(36));
+                      dotLp.rightMargin = dp(12);
+                      colors.addView(dot, dotLp);
+                  }
+                  card.addView(colors, rowLp(8));
+
+                  toggleRow(card, "Bigger text", "bigText", false, null);
+                  toggleRow(card, "Vibrate on tap", "vibrate", true, null);
+                  toggleRow(card, "Click sound", "sound", false, null);
+                  toggleRow(card, "Snap to the screen edge", "snap", true,
+                          "The floating counter slides to the left or right edge when you let go.");
+                  toggleRow(card, "Lock position", "lock", false, null);
+                  toggleRow(card, "Fade when idle", "fade", false,
+                          "The floating counter turns see-through after a few seconds without touching it.");
+                  toggleRow(card, "Volume buttons count", "volume", false,
+                          "Volume up adds 1 and volume down subtracts 1, even with the screen off. "
+                                  + "While this is on, the volume buttons stop changing the volume.");
+                  Button access = pill("Open Accessibility settings", PILL, Color.WHITE, 38);
+                  access.setOnClickListener(v -> startActivity(
+                          new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+                  card.addView(access, rowLp(8));
+                  card.addView(text("Turn on \"Ellery volume buttons\" there. If it is greyed out, "
+                          + "open this app's info page, tap the three dots and choose Allow restricted settings.",
+                          12, SUB), rowLp(6));
+                  page.addView(card);
+              }
+
+              private void buildSaves() {
+                  page.addView(heading("Saved totals"));
+
+                  LinearLayout chips = new LinearLayout(this);
+                  String[] labels = {"All", "Today", "Yesterday",
+                          filter == 3 ? new SimpleDateFormat("MMM d", Locale.getDefault())
+                                  .format(new Date(pickedDay)) : "Pick day"};
+                  for (int i = 0; i < 4; i++) {
+                      final int value = i;
+                      Button chip = pill(labels[i], i == filter ? accentColor : PILL, Color.WHITE, 36);
+                      chip.setOnClickListener(v -> {
+                          if (value == 3) {
+                              pickDay();
+                          } else {
+                              filter = value;
+                              build();
+                          }
+                      });
+                      chips.addView(chip, wlp(36));
+                  }
+                  page.addView(chips);
+
+                  JSONArray saves = Saves.all(prefs);
+                  long[] range = range();
+                  List<Integer> shown = new ArrayList<>();
+                  for (int i = saves.length() - 1; i >= 0; i--) {
+                      JSONObject item = saves.optJSONObject(i);
+                      if (item == null) continue;
+                      long time = item.optLong("time");
+                      if (filter == 0 || (time >= range[0] && time < range[1])) shown.add(i);
+                  }
+
+                  // Totals for what is shown
+                  LinearLayout summary = card();
+                  int sum = 0;
+                  Map<String, Integer> perCounter = new LinkedHashMap<>();
+                  for (int i : shown) {
+                      JSONObject item = saves.optJSONObject(i);
+                      int total = item.optInt("total");
+                      String counter = item.optString("counter", "Counter");
+                      sum += total;
+                      Integer old = perCounter.get(counter);
+                      perCounter.put(counter, (old == null ? 0 : old) + total);
+                  }
+                  TextView big = text(sum + " total", 24, Color.WHITE);
+                  big.setTypeface(null, Typeface.BOLD);
+                  summary.addView(big);
+                  summary.addView(text(shown.size() + (shown.size() == 1 ? " save" : " saves"), 13, SUB));
+                  for (Map.Entry<String, Integer> entry : perCounter.entrySet()) {
+                      summary.addView(text(entry.getKey() + ": " + entry.getValue(), 14, accentColor), rowLp(4));
+                  }
+                  LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(MATCH, WRAP);
+                  sp.topMargin = dp(10);
+                  summary.setLayoutParams(sp);
+                  page.addView(summary);
+
+                  // Export, share, backup, restore
+                  final String csv = csvText(saves, shown);
+                  LinearLayout out = new LinearLayout(this);
+                  Button export = pill("Export CSV", PILL, Color.WHITE, 40);
+                  export.setOnClickListener(v -> {
+                      pendingText = csv;
+                      createDocument("text/csv", "counter-saves-" + stamp() + ".csv", REQ_CSV);
+                  });
+                  Button share = pill("Share", PILL, Color.WHITE, 40);
+                  share.setOnClickListener(v -> {
+                      Intent send = new Intent(Intent.ACTION_SEND);
+                      send.setType("text/plain");
+                      send.putExtra(Intent.EXTRA_SUBJECT, "Counter saves");
+                      send.putExtra(Intent.EXTRA_TEXT, csv);
+                      startActivity(Intent.createChooser(send, "Share saves"));
+                  });
+                  out.addView(export, wlp(40));
+                  out.addView(share, wlp(40));
+                  page.addView(out, rowLp(10));
+
+                  LinearLayout backup = new LinearLayout(this);
+                  Button save = pill("Backup", PILL, Color.WHITE, 40);
+                  save.setOnClickListener(v -> {
+                      pendingText = backupJson();
+                      createDocument("application/json", "counter-backup-" + stamp() + ".json", REQ_BACKUP);
+                  });
+                  Button restore = pill("Restore", PILL, Color.WHITE, 40);
+                  restore.setOnClickListener(v -> {
+                      Intent open = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                      open.addCategory(Intent.CATEGORY_OPENABLE);
+                      open.setType("*/*");
+                      startActivityForResult(open, REQ_RESTORE);
+                  });
+                  backup.addView(save, wlp(40));
+                  backup.addView(restore, wlp(40));
+                  page.addView(backup, rowLp(6));
+                  page.addView(text("Export saves what is shown above. Backup saves everything, "
+                          + "including counters and settings.", 12, SUB), rowLp(6));
+
+                  if (shown.isEmpty()) {
+                      page.addView(text(filter == 0 ? "Nothing saved yet. Open the three dots on the "
+                              + "floating counter and tap Save." : "Nothing saved for this day.", 14, SUB),
+                              rowLp(16));
+                  }
+                  for (int i : shown) {
+                      JSONObject item = saves.optJSONObject(i);
+                      page.addView(saveCard(i, item.optString("name", "Save"), item.optInt("total"),
+                              item.optString("counter", "Counter"),
+                              dateFormat.format(new Date(item.optLong("time")))));
+                  }
+              }
+
+              private LinearLayout saveCard(final int index, final String name, int total, String counter,
+                                            String when) {
+                  LinearLayout card = card();
+                  LinearLayout top = new LinearLayout(this);
+                  top.setGravity(Gravity.CENTER_VERTICAL);
+                  TextView nameView = text(name, 16, Color.WHITE);
+                  nameView.setTypeface(null, Typeface.BOLD);
+                  top.addView(nameView, new LinearLayout.LayoutParams(0, WRAP, 1f));
+                  top.addView(text(String.valueOf(total), 26, accentColor));
+                  card.addView(top);
+                  card.addView(text(counter + "  ·  " + when, 12, SUB));
+
+                  LinearLayout row = new LinearLayout(this);
+                  Button rename = pill("Rename", PILL, Color.WHITE, 36);
+                  rename.setOnClickListener(v -> askName(index, name));
+                  Button delete = pill("Delete", Color.rgb(150, 50, 60), Color.WHITE, 36);
+                  delete.setOnClickListener(v -> askDelete(index));
+                  row.addView(rename, wlp(36));
+                  row.addView(delete, wlp(36));
+                  card.addView(row, rowLp(10));
+
+                  LinearLayout.LayoutParams cp = (LinearLayout.LayoutParams) card.getLayoutParams();
+                  cp.topMargin = dp(10);
+                  return card;
+              }
+
+              // ---------- actions ----------
+
+              private void startCounter() {
+                  if (Settings.canDrawOverlays(this)) {
+                      Intent counter = new Intent(this, CounterService.class);
+                      if (Build.VERSION.SDK_INT >= 26) startForegroundService(counter);
+                      else startService(counter);
+                  } else {
+                      startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                              Uri.parse("package:" + getPackageName())));
+                  }
+              }
+
+              private void askName(final int index, String current) {
+                  final EditText input = new EditText(this);
+                  input.setSingleLine(true);
+                  input.setText(current);
+                  input.setSelectAllOnFocus(true);
+                  new AlertDialog.Builder(this)
+                          .setTitle("Name this save")
+                          .setView(input)
+                          .setPositiveButton("Save", (d, w) -> {
+                              Saves.rename(prefs, index, input.getText().toString().trim());
+                              build();
+                          })
+                          .setNegativeButton("Cancel", null)
+                          .show();
+              }
+
+              private void askCounterName(final int index, String current) {
+                  final EditText input = new EditText(this);
+                  input.setSingleLine(true);
+                  input.setText(current);
+                  input.setSelectAllOnFocus(true);
+                  new AlertDialog.Builder(this)
+                          .setTitle("Name this counter")
+                          .setView(input)
+                          .setPositiveButton("Save", (d, w) -> {
+                              String name = input.getText().toString().trim();
+                              if (name.length() > 0) prefs.edit().putString("n" + index, name).apply();
+                              build();
+                          })
+                          .setNegativeButton("Cancel", null)
+                          .show();
+              }
+
+              private void askDelete(final int index) {
+                  new AlertDialog.Builder(this)
+                          .setTitle("Delete this save?")
+                          .setPositiveButton("Delete", (d, w) -> {
+                              Saves.delete(prefs, index);
+                              build();
+                          })
+                          .setNegativeButton("Cancel", null)
+                          .show();
+              }
+
+              private void pickDay() {
+                  Calendar c = Calendar.getInstance();
+                  if (filter == 3) c.setTimeInMillis(pickedDay);
+                  new DatePickerDialog(this, (picker, year, month, day) -> {
+                      Calendar chosen = Calendar.getInstance();
+                      chosen.set(year, month, day, 0, 0, 0);
+                      chosen.set(Calendar.MILLISECOND, 0);
+                      pickedDay = chosen.getTimeInMillis();
+                      filter = 3;
+                      build();
+                  }, c.get(Calendar.YEAR), c.get(Calendar.MONTH), c.get(Calendar.DAY_OF_MONTH)).show();
+              }
+
+              private long[] range() {
+                  Calendar c = Calendar.getInstance();
+                  if (filter == 3) c.setTimeInMillis(pickedDay);
+                  c.set(Calendar.HOUR_OF_DAY, 0);
+                  c.set(Calendar.MINUTE, 0);
+                  c.set(Calendar.SECOND, 0);
+                  c.set(Calendar.MILLISECOND, 0);
+                  if (filter == 2) c.add(Calendar.DAY_OF_YEAR, -1);
+                  long start = c.getTimeInMillis();
+                  c.add(Calendar.DAY_OF_YEAR, 1);
+                  return new long[] {start, c.getTimeInMillis()};
+              }
+
+              private String stamp() {
+                  return new SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(new Date());
+              }
+
+              // ---------- files ----------
+
+              private void createDocument(String type, String fileName, int request) {
+                  Intent create = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                  create.addCategory(Intent.CATEGORY_OPENABLE);
+                  create.setType(type);
+                  create.putExtra(Intent.EXTRA_TITLE, fileName);
+                  startActivityForResult(create, request);
+              }
+
+              @Override
+              protected void onActivityResult(int request, int result, Intent data) {
+                  super.onActivityResult(request, result, data);
+                  if (result != RESULT_OK || data == null || data.getData() == null) return;
+                  Uri uri = data.getData();
+                  try {
+                      if (request == REQ_CSV || request == REQ_BACKUP) {
+                          OutputStream out = getContentResolver().openOutputStream(uri);
+                          if (out == null || pendingText == null) throw new Exception("No file to write");
+                          out.write(pendingText.getBytes("UTF-8"));
+                          out.close();
+                          toast(request == REQ_CSV ? "CSV saved" : "Backup saved");
+                      } else if (request == REQ_RESTORE) {
+                          InputStream in = getContentResolver().openInputStream(uri);
+                          if (in == null) throw new Exception("Cannot open the file");
+                          ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+                          byte[] chunk = new byte[4096];
+                          int read;
+                          while ((read = in.read(chunk)) > 0) buffer.write(chunk, 0, read);
+                          in.close();
+                          restore(buffer.toString("UTF-8"));
+                      }
+                  } catch (Exception e) {
+                      toast("That did not work: " + e.getMessage());
+                  }
+              }
+
+              private String csvText(JSONArray saves, List<Integer> shown) {
+                  SimpleDateFormat day = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+                  SimpleDateFormat clock = new SimpleDateFormat("HH:mm", Locale.US);
+                  StringBuilder csv = new StringBuilder("Name,Counter,Total,Date,Time\n");
+                  for (int i : shown) {
+                      JSONObject item = saves.optJSONObject(i);
+                      Date date = new Date(item.optLong("time"));
+                      csv.append(quote(item.optString("name", "Save"))).append(',')
+                              .append(quote(item.optString("counter", "Counter"))).append(',')
+                              .append(item.optInt("total")).append(',')
+                              .append(day.format(date)).append(',')
+                              .append(clock.format(date)).append('\n');
+                  }
+                  return csv.toString();
+              }
+
+              private String quote(String value) {
+                  return "\"" + value.replace("\"", "\"\"") + "\"";
+              }
+
+              private String backupJson() {
+                  try {
+                      JSONObject root = new JSONObject();
+                      for (Map.Entry<String, ?> entry : prefs.getAll().entrySet()) {
+                          if (entry.getKey().equals("restoredAt")) continue;
+                          Object value = entry.getValue();
+                          JSONObject item = new JSONObject();
+                          if (value instanceof Boolean) item.put("t", "b").put("v", value);
+                          else if (value instanceof Integer) item.put("t", "i").put("v", value);
+                          else if (value instanceof Long) item.put("t", "l").put("v", value);
+                          else if (value instanceof Float) item.put("t", "f").put("v", ((Float) value).doubleValue());
+                          else if (value instanceof String) item.put("t", "s").put("v", value);
+                          else continue;
+                          root.put(entry.getKey(), item);
+                      }
+                      return root.toString();
+                  } catch (Exception e) {
+                      return "{}";
+                  }
+              }
+
+              private void restore(String json) throws Exception {
+                  JSONObject root = new JSONObject(json);
+                  SharedPreferences.Editor editor = prefs.edit();
+                  Iterator<String> keys = root.keys();
+                  while (keys.hasNext()) {
+                      String key = keys.next();
+                      JSONObject item = root.getJSONObject(key);
+                      switch (item.getString("t")) {
+                          case "b": editor.putBoolean(key, item.getBoolean("v")); break;
+                          case "i": editor.putInt(key, item.getInt("v")); break;
+                          case "l": editor.putLong(key, item.getLong("v")); break;
+                          case "f": editor.putFloat(key, (float) item.getDouble("v")); break;
+                          case "s": editor.putString(key, item.getString("v")); break;
+                          default: break;
+                      }
+                  }
+                  editor.putLong("restoredAt", System.currentTimeMillis());
+                  editor.apply();
+                  build();
+                  toast("Backup restored");
+              }
+
+              // ---------- small helpers ----------
+
+              private void toggleRow(LinearLayout parent, String label, final String key, boolean def,
+                                     String hint) {
+                  LinearLayout row = new LinearLayout(this);
+                  row.setGravity(Gravity.CENTER_VERTICAL);
+                  LinearLayout texts = new LinearLayout(this);
+                  texts.setOrientation(LinearLayout.VERTICAL);
+                  texts.addView(text(label, 15, Color.WHITE));
+                  if (hint != null) texts.addView(text(hint, 12, SUB));
+                  row.addView(texts, new LinearLayout.LayoutParams(0, WRAP, 1f));
+                  Switch toggle = new Switch(this);
+                  toggle.setChecked(prefs.getBoolean(key, def));
+                  toggle.setOnCheckedChangeListener((b, on) -> prefs.edit().putBoolean(key, on).apply());
+                  row.addView(toggle);
+                  parent.addView(row, rowLp(14));
+              }
+
+              private int dp(float value) {
+                  return Math.round(value * density);
+              }
+
+              private GradientDrawable fill(int color, float radiusDp) {
+                  GradientDrawable d = new GradientDrawable();
+                  d.setColor(color);
+                  d.setCornerRadius(radiusDp * density);
+                  return d;
+              }
+
+              private LinearLayout card() {
+                  LinearLayout card = new LinearLayout(this);
+                  card.setOrientation(LinearLayout.VERTICAL);
+                  card.setPadding(dp(16), dp(14), dp(16), dp(14));
+                  card.setBackground(fill(CARD, 24));
+                  card.setLayoutParams(new LinearLayout.LayoutParams(MATCH, WRAP));
+                  return card;
+              }
+
+              private TextView heading(String value) {
+                  TextView t = text(value, 18, Color.WHITE);
+                  t.setTypeface(null, Typeface.BOLD);
+                  t.setPadding(0, dp(24), 0, dp(8));
+                  return t;
+              }
+
+              private TextView text(String value, float sizeSp, int color) {
+                  TextView t = new TextView(this);
+                  t.setText(value);
+                  t.setTextSize(sizeSp);
+                  t.setTextColor(color);
+                  return t;
+              }
+
+              private Button pill(String label, int bg, int fg, float heightDp) {
+                  Button b = new Button(this);
+                  b.setText(label);
+                  b.setAllCaps(false);
+                  b.setTextColor(fg);
+                  b.setPadding(0, 0, 0, 0);
+                  b.setMinHeight(0);
+                  b.setMinimumHeight(0);
+                  b.setMinWidth(0);
+                  b.setMinimumWidth(0);
+                  b.setBackground(fill(bg, 100));
+                  return b;
+              }
+
+              private LinearLayout.LayoutParams wlp(float heightDp) {
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, dp(heightDp), 1f);
+                  p.leftMargin = dp(3);
+                  p.rightMargin = dp(3);
+                  return p;
+              }
+
+              private LinearLayout.LayoutParams rowLp(float topDp) {
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(MATCH, WRAP);
+                  p.topMargin = dp(topDp);
+                  return p;
+              }
+
+              private void toast(String message) {
+                  Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/counter/NameActivity.java <<'EOF'
+          package com.example.counter;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.SharedPreferences;
+          import android.os.Bundle;
+          import android.view.WindowManager;
+          import android.widget.EditText;
+          import android.widget.Toast;
+
+          // Small window that asks for a name when you tap Save on the floating counter
+          public class NameActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  final SharedPreferences prefs = getSharedPreferences("counter", MODE_PRIVATE);
+                  final int total = getIntent().getIntExtra("total", 0);
+                  String given = getIntent().getStringExtra("counter");
+                  final String counter = given == null ? "Counter" : given;
+                  final String fallback = "Save #" + (Saves.all(prefs).length() + 1);
+
+                  final EditText input = new EditText(this);
+                  input.setSingleLine(true);
+                  input.setHint(fallback);
+
+                  AlertDialog dialog = new AlertDialog.Builder(this)
+                          .setTitle("Save " + total + " (" + counter + ")")
+                          .setMessage("Give this save a name, or leave it empty to use the default.")
+                          .setView(input)
+                          .setPositiveButton("Save", (d, which) -> {
+                              String name = input.getText().toString().trim();
+                              Saves.add(prefs, name.length() > 0 ? name : fallback, counter, total);
+                              Toast.makeText(this, "Saved", Toast.LENGTH_SHORT).show();
+                          })
+                          .setNegativeButton("Cancel", null)
+                          .create();
+                  dialog.setOnDismissListener(d -> finish());
+                  dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+                  dialog.show();
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/counter/CounterAccessibility.java <<'EOF'
+          package com.example.counter;
+
+          import android.accessibilityservice.AccessibilityService;
+          import android.view.KeyEvent;
+          import android.view.accessibility.AccessibilityEvent;
+
+          // Lets the volume buttons add and subtract, even with the screen off.
+          // It only listens to the volume keys and does nothing else.
+          public class CounterAccessibility extends AccessibilityService {
+              @Override
+              public void onAccessibilityEvent(AccessibilityEvent event) { }
+
+              @Override
+              public void onInterrupt() { }
+
+              @Override
+              protected boolean onKeyEvent(KeyEvent event) {
+                  int code = event.getKeyCode();
+                  if (code != KeyEvent.KEYCODE_VOLUME_UP && code != KeyEvent.KEYCODE_VOLUME_DOWN) {
+                      return false;
+                  }
+                  CounterService counter = CounterService.instance;
+                  if (counter == null || !counter.volumeEnabled()) return false;
+                  if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                      counter.change(code == KeyEvent.KEYCODE_VOLUME_UP ? 1 : -1);
+                  }
+                  return true;
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/counter/Saves.java <<'EOF'
+          package com.example.counter;
+
+          import android.content.SharedPreferences;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          // Saved totals live in the same preferences as the counter, as a JSON list
+          public class Saves {
+              public static JSONArray all(SharedPreferences prefs) {
+                  try {
+                      return new JSONArray(prefs.getString("saves", "[]"));
+                  } catch (Exception e) {
+                      return new JSONArray();
+                  }
+              }
+
+              public static void add(SharedPreferences prefs, String name, String counter, int total) {
+                  try {
+                      JSONArray list = all(prefs);
+                      JSONObject item = new JSONObject();
+                      item.put("name", name);
+                      item.put("counter", counter);
+                      item.put("total", total);
+                      item.put("time", System.currentTimeMillis());
+                      list.put(item);
+                      prefs.edit().putString("saves", list.toString()).apply();
+                  } catch (Exception e) {
+                      // nothing to do
+                  }
+              }
+
+              public static void rename(SharedPreferences prefs, int index, String name) {
+                  try {
+                      JSONArray list = all(prefs);
+                      if (name.length() > 0) {
+                          list.getJSONObject(index).put("name", name);
+                          prefs.edit().putString("saves", list.toString()).apply();
+                      }
+                  } catch (Exception e) {
+                      // nothing to do
+                  }
+              }
+
+              public static void delete(SharedPreferences prefs, int index) {
+                  JSONArray list = all(prefs);
+                  list.remove(index);
+                  prefs.edit().putString("saves", list.toString()).apply();
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/counter/CounterService.java <<'EOF'
+          package com.example.counter;
+
+          import android.animation.ValueAnimator;
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.graphics.Canvas;
+          import android.graphics.Color;
+          import android.graphics.Paint;
+          import android.graphics.PixelFormat;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.text.TextUtils;
+          import android.view.Gravity;
+          import android.view.HapticFeedbackConstants;
+          import android.view.MotionEvent;
+          import android.view.SoundEffectConstants;
+          import android.view.View;
+          import android.view.ViewConfiguration;
+          import android.view.ViewGroup;
+          import android.view.WindowManager;
+          import android.widget.Button;
+          import android.widget.FrameLayout;
+          import android.widget.LinearLayout;
+          import android.widget.SeekBar;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import java.util.ArrayList;
+          import java.util.Arrays;
+          import java.util.HashSet;
+          import java.util.List;
+          import java.util.Set;
+
+          public class CounterService extends Service {
+              static CounterService instance;
+
+              private static final int MATCH = LinearLayout.LayoutParams.MATCH_PARENT;
+              private static final int WRAP = LinearLayout.LayoutParams.WRAP_CONTENT;
+              private static final float MIN_WIDTH = 150f;
+              private static final float MAX_WIDTH = 360f;
+              private static final float MIN_HEIGHT = 0.8f;
+              private static final float MAX_HEIGHT = 2.0f;
+              private static final Set<String> REBUILD_KEYS = new HashSet<>(Arrays.asList(
+                      "theme", "accent", "bigText", "n0", "n1", "n2", "restoredAt"));
+
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private final List<Runnable> sizers = new ArrayList<>();
+              private final int[] counts = new int[3];
+              private final String[] names = new String[3];
+              private final List<List<Integer>> undo = new ArrayList<>();
+              private final TextView[] tabs = new TextView[3];
+              private final Button[] quick = new Button[4];
+
+              private WindowManager windows;
+              private WindowManager.LayoutParams params;
+              private GradientDrawable windowBg;
+              private LinearLayout box, content, menu, menuButtons, confirmRow, settingsPanel;
+              private TextView display, bubble, dots, transparencyLabel, stepValue;
+              private Button lockButton;
+              private SeekBar bar;
+              private View handle;
+              private SharedPreferences saved;
+              private SharedPreferences.OnSharedPreferenceChangeListener prefsListener;
+              private float density;
+
+              // settings
+              private int cur, theme, accent, transparency, step;
+              private boolean bigText, vibrate, sound, snap, lock, fade, collapsed;
+              private float widthDp, heightScale;
+
+              // palette
+              private int cText, cSub, cPill, cOp, cCircle, cSegBg, cSegSel, cAccent;
+
+              private final Runnable fadeTask = () -> {
+                  if (box != null) box.animate().alpha(0.35f).setDuration(300).start();
+              };
+
+              @Override
+              public IBinder onBind(Intent intent) { return null; }
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  instance = this;
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      NotificationChannel channel = new NotificationChannel(
+                              "counter", "Counter", NotificationManager.IMPORTANCE_LOW);
+                      getSystemService(NotificationManager.class).createNotificationChannel(channel);
+                      startForeground(1, new Notification.Builder(this, "counter")
+                              .setContentTitle("Ellery is on")
+                              .setSmallIcon(android.R.drawable.ic_input_add)
+                              .build());
+                  }
+
+                  density = getResources().getDisplayMetrics().density;
+                  saved = getSharedPreferences("counter", MODE_PRIVATE);
+                  for (int i = 0; i < 3; i++) undo.add(new ArrayList<Integer>());
+                  loadSettings();
+                  loadCounts();
+                  widthDp = Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, saved.getFloat("w2", 220f)));
+                  heightScale = Math.max(MIN_HEIGHT, Math.min(MAX_HEIGHT, saved.getFloat("h2", 1f)));
+                  windows = (WindowManager) getSystemService(WINDOW_SERVICE);
+
+                  params = new WindowManager.LayoutParams(
+                          collapsed ? WRAP : dp(widthDp),
+                          WRAP,
+                          Build.VERSION.SDK_INT >= 26
+                                  ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                                  : WindowManager.LayoutParams.TYPE_PHONE,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                          PixelFormat.TRANSLUCENT);
+                  params.gravity = Gravity.TOP | Gravity.START;
+                  params.x = saved.getInt("x", 60);
+                  params.y = saved.getInt("y", 300);
+
+                  buildAll();
+                  applyBlur();
+                  windows.addView(box, params);
+
+                  prefsListener = (p, key) -> {
+                      if (key == null) return;
+                      loadSettings();
+                      if (REBUILD_KEYS.contains(key)) {
+                          loadCounts();
+                          handler.post(this::rebuild);
+                      } else {
+                          wake();
+                      }
+                  };
+                  saved.registerOnSharedPreferenceChangeListener(prefsListener);
+                  wake();
+              }
+
+              // ---------- settings and data ----------
+
+              private void loadSettings() {
+                  theme = Math.max(0, Math.min(2, saved.getInt("theme", 0)));
+                  accent = Math.max(0, Math.min(4, saved.getInt("accent", 0)));
+                  bigText = saved.getBoolean("bigText", false);
+                  vibrate = saved.getBoolean("vibrate", true);
+                  sound = saved.getBoolean("sound", false);
+                  snap = saved.getBoolean("snap", true);
+                  lock = saved.getBoolean("lock", false);
+                  fade = saved.getBoolean("fade", false);
+                  collapsed = saved.getBoolean("collapsed", false);
+                  transparency = Math.max(0, Math.min(80, saved.getInt("transparency", 0)));
+                  step = Math.max(1, Math.min(999, saved.getInt("step", 3)));
+              }
+
+              private void loadCounts() {
+                  cur = Math.max(0, Math.min(2, saved.getInt("cur", 0)));
+                  for (int i = 0; i < 3; i++) {
+                      int old = i == 0 ? saved.getInt("count", 0) : 0;
+                      counts[i] = saved.getInt("c" + i, old);
+                      names[i] = saved.getString("n" + i, "Count " + (i + 1));
+                  }
+              }
+
+              boolean volumeEnabled() {
+                  return saved.getBoolean("volume", false);
+              }
+
+              // Adds or subtracts on the selected counter (also used by the volume buttons)
+              void change(int delta) {
+                  pushUndo();
+                  counts[cur] += delta;
+                  show();
+                  wake();
+              }
+
+              private void pushUndo() {
+                  List<Integer> list = undo.get(cur);
+                  list.add(counts[cur]);
+                  if (list.size() > 50) list.remove(0);
+              }
+
+              private void undoLast() {
+                  List<Integer> list = undo.get(cur);
+                  if (list.isEmpty()) {
+                      toast("Nothing to undo");
+                      return;
+                  }
+                  counts[cur] = list.remove(list.size() - 1);
+                  show();
+              }
+
+              private void show() {
+                  renderDisplay();
+                  SharedPreferences.Editor editor = saved.edit();
+                  for (int i = 0; i < 3; i++) editor.putInt("c" + i, counts[i]);
+                  editor.putInt("cur", cur);
+                  editor.apply();
+              }
+
+              private void renderDisplay() {
+                  String value = String.valueOf(counts[cur]);
+                  display.setText(value);
+                  display.setTextSize(Math.max(ts(18), ts(40) * Math.min(1f, 6f / value.length())));
+                  bubble.setText(value);
+                  bubble.setTextSize(Math.max(10, 18 * Math.min(1f, 4f / value.length())));
+              }
+
+              private void select(int index) {
+                  cur = index;
+                  styleTabs();
+                  show();
+              }
+
+              private void setStep(int value) {
+                  step = Math.max(1, Math.min(999, value));
+                  saved.edit().putInt("step", step).apply();
+                  stepValue.setText(String.valueOf(step));
+                  quick[3].setText("+" + step);
+              }
+
+              // ---------- building the window ----------
+
+              private void buildAll() {
+                  applyPalette();
+                  sizers.clear();
+                  buildViews();
+                  applyHeights();
+                  applyWindow();
+                  styleTabs();
+                  show();
+                  setCollapsed(collapsed, false);
+              }
+
+              private void rebuild() {
+                  if (box != null && box.isAttachedToWindow()) windows.removeView(box);
+                  buildAll();
+                  applyBlur();
+                  windows.addView(box, params);
+                  wake();
+              }
+
+              private void applyPalette() {
+                  int[] accents = {Color.rgb(26, 127, 224), Color.rgb(46, 170, 110), Color.rgb(240, 140, 40),
+                          Color.rgb(235, 90, 150), Color.rgb(150, 100, 235)};
+                  cAccent = accents[accent];
+                  if (theme == 2) { // glass light
+                      cText = Color.rgb(20, 24, 36);
+                      cSub = Color.argb(160, 20, 24, 36);
+                      cPill = Color.argb(45, 0, 0, 0);
+                      cOp = Color.argb(75, 0, 0, 0);
+                      cCircle = Color.argb(45, 0, 0, 0);
+                      cSegBg = Color.argb(40, 0, 0, 0);
+                      cSegSel = Color.argb(150, 255, 255, 255);
+                  } else if (theme == 1) { // glass dark
+                      cText = Color.WHITE;
+                      cSub = Color.argb(190, 255, 255, 255);
+                      cPill = Color.argb(70, 255, 255, 255);
+                      cOp = Color.argb(40, 255, 255, 255);
+                      cCircle = Color.argb(60, 255, 255, 255);
+                      cSegBg = Color.argb(50, 0, 0, 0);
+                      cSegSel = Color.argb(95, 255, 255, 255);
+                  } else { // black, like the Xiaomi calculator
+                      cText = Color.WHITE;
+                      cSub = Color.rgb(160, 160, 165);
+                      cPill = Color.rgb(75, 75, 78);
+                      cOp = Color.rgb(38, 38, 40);
+                      cCircle = Color.rgb(58, 58, 60);
+                      cSegBg = Color.rgb(40, 40, 42);
+                      cSegSel = Color.rgb(88, 88, 92);
+                  }
+              }
+
+              private void buildViews() {
+                  box = new DraggableBox();
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  windowBg = new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[] {0, 0});
+                  box.setBackground(windowBg);
+
+                  content = new LinearLayout(this);
+                  content.setOrientation(LinearLayout.VERTICAL);
+                  box.addView(content, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+                  bubble = text("0", cText);
+                  bubble.setGravity(Gravity.CENTER);
+                  bubble.setSingleLine(true);
+                  bubble.setVisibility(View.GONE);
+                  bubble.setOnClickListener(v -> {
+                      tap(v);
+                      setCollapsed(false, true);
+                  });
+                  box.addView(bubble, new LinearLayout.LayoutParams(dp(46), dp(46)));
+
+                  // Top bar: expand and shrink on the left, three dots in the middle, close on the right
+                  FrameLayout top = new FrameLayout(this);
+                  LinearLayout left = new LinearLayout(this);
+                  left.setGravity(Gravity.CENTER_VERTICAL);
+                  IconView expand = icon(IconView.EXPAND);
+                  expand.setOnClickListener(v -> {
+                      tap(v);
+                      openDashboard();
+                  });
+                  IconView shrink = icon(IconView.MINUS);
+                  shrink.setOnClickListener(v -> {
+                      tap(v);
+                      setCollapsed(true, true);
+                  });
+                  left.addView(expand, new LinearLayout.LayoutParams(dp(30), dp(30)));
+                  LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(dp(30), dp(30));
+                  sp.leftMargin = dp(6);
+                  left.addView(shrink, sp);
+                  top.addView(left, new FrameLayout.LayoutParams(WRAP, WRAP,
+                          Gravity.START | Gravity.CENTER_VERTICAL));
+
+                  dots = text("•••", cAccent);
+                  dots.setGravity(Gravity.CENTER);
+                  dots.setPadding(dp(8), 0, dp(8), 0);
+                  dots.setOnClickListener(v -> {
+                      tap(v);
+                      toggleMenu();
+                  });
+                  sized(dots, 0, 22);
+                  top.addView(dots, new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.CENTER));
+
+                  IconView close = icon(IconView.CLOSE);
+                  close.setOnClickListener(v -> {
+                      tap(v);
+                      stopSelf();
+                  });
+                  top.addView(close, new FrameLayout.LayoutParams(dp(30), dp(30),
+                          Gravity.END | Gravity.CENTER_VERTICAL));
+                  content.addView(top, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+                  // Menu from the three dots: save and reset
+                  menu = new LinearLayout(this);
+                  menu.setOrientation(LinearLayout.VERTICAL);
+                  menu.setVisibility(View.GONE);
+                  menuButtons = new LinearLayout(this);
+                  Button save = pill("Save", cAccent, Color.WHITE, 12, 32);
+                  save.setOnClickListener(v -> {
+                      tap(v);
+                      askNameAndSave();
+                  });
+                  Button reset = pill("Reset", cOp, cText, 12, 32);
+                  reset.setOnClickListener(v -> {
+                      tap(v);
+                      menuButtons.setVisibility(View.GONE);
+                      confirmRow.setVisibility(View.VISIBLE);
+                      relayout();
+                  });
+                  menuButtons.addView(save, wlp());
+                  menuButtons.addView(reset, wlp());
+                  menu.addView(menuButtons, rowLp(8));
+
+                  confirmRow = new LinearLayout(this);
+                  confirmRow.setOrientation(LinearLayout.VERTICAL);
+                  confirmRow.setVisibility(View.GONE);
+                  TextView confirmText = text("Reset this counter to 0?", cSub);
+                  confirmText.setGravity(Gravity.CENTER);
+                  sized(confirmText, 0, 12);
+                  LinearLayout confirmButtons = new LinearLayout(this);
+                  Button yes = pill("Yes, reset", Color.rgb(211, 76, 92), Color.WHITE, 12, 32);
+                  yes.setOnClickListener(v -> {
+                      tap(v);
+                      pushUndo();
+                      counts[cur] = 0;
+                      show();
+                      toggleMenu();
+                  });
+                  Button no = pill("Cancel", cOp, cText, 12, 32);
+                  no.setOnClickListener(v -> {
+                      tap(v);
+                      cancelReset();
+                  });
+                  confirmButtons.addView(yes, wlp());
+                  confirmButtons.addView(no, wlp());
+                  confirmRow.addView(confirmText, new LinearLayout.LayoutParams(MATCH, WRAP));
+                  confirmRow.addView(confirmButtons, rowLp(6));
+                  menu.addView(confirmRow, rowLp(8));
+                  content.addView(menu, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+                  // Counter tabs and the settings gear
+                  LinearLayout tabsRow = new LinearLayout(this);
+                  tabsRow.setGravity(Gravity.CENTER_VERTICAL);
+                  LinearLayout segment = new LinearLayout(this);
+                  segment.setPadding(dp(3), dp(3), dp(3), dp(3));
+                  segment.setBackground(fill(cSegBg, 100));
+                  for (int i = 0; i < 3; i++) {
+                      final int index = i;
+                      tabs[i] = text(names[i], cText);
+                      tabs[i].setGravity(Gravity.CENTER);
+                      tabs[i].setSingleLine(true);
+                      tabs[i].setEllipsize(TextUtils.TruncateAt.END);
+                      tabs[i].setPadding(dp(4), 0, dp(4), 0);
+                      tabs[i].setOnClickListener(v -> {
+                          tap(v);
+                          select(index);
+                      });
+                      sized(tabs[i], 28, 11);
+                      segment.addView(tabs[i], new LinearLayout.LayoutParams(0, WRAP, 1f));
+                  }
+                  tabsRow.addView(segment, new LinearLayout.LayoutParams(0, WRAP, 1f));
+                  IconView gear = icon(IconView.GEAR);
+                  gear.setOnClickListener(v -> {
+                      tap(v);
+                      toggleSettings();
+                  });
+                  LinearLayout.LayoutParams gp = new LinearLayout.LayoutParams(dp(30), dp(30));
+                  gp.leftMargin = dp(8);
+                  tabsRow.addView(gear, gp);
+                  content.addView(tabsRow, rowLp(8));
+
+                  // Settings panel from the gear
+                  settingsPanel = new LinearLayout(this);
+                  settingsPanel.setOrientation(LinearLayout.VERTICAL);
+                  settingsPanel.setVisibility(View.GONE);
+                  transparencyLabel = text("", cSub);
+                  sized(transparencyLabel, 0, 11);
+                  settingsPanel.addView(transparencyLabel, rowLp(8));
+                  bar = new SeekBar(this);
+                  bar.setMax(80);
+                  bar.setProgress(transparency);
+                  bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      @Override
+                      public void onProgressChanged(SeekBar b, int value, boolean fromUser) {
+                          transparency = value;
+                          applyWindow();
+                      }
+
+                      @Override
+                      public void onStartTrackingTouch(SeekBar b) { }
+
+                      @Override
+                      public void onStopTrackingTouch(SeekBar b) {
+                          saved.edit().putInt("transparency", transparency).apply();
+                      }
+                  });
+                  settingsPanel.addView(bar, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+                  LinearLayout stepRow = new LinearLayout(this);
+                  stepRow.setGravity(Gravity.CENTER_VERTICAL);
+                  TextView stepLabel = text("Custom step", cSub);
+                  sized(stepLabel, 0, 11);
+                  stepRow.addView(stepLabel, new LinearLayout.LayoutParams(0, WRAP, 1f));
+                  Button stepMinus = pill("-", cPill, cText, 14, 28);
+                  stepMinus.setOnClickListener(v -> {
+                      tap(v);
+                      setStep(step - 1);
+                  });
+                  stepValue = text(String.valueOf(step), cText);
+                  stepValue.setGravity(Gravity.CENTER);
+                  sized(stepValue, 0, 13);
+                  Button stepPlus = pill("+", cPill, cText, 14, 28);
+                  stepPlus.setOnClickListener(v -> {
+                      tap(v);
+                      setStep(step + 1);
+                  });
+                  stepRow.addView(stepMinus, new LinearLayout.LayoutParams(dp(34), WRAP));
+                  stepRow.addView(stepValue, new LinearLayout.LayoutParams(dp(40), WRAP));
+                  stepRow.addView(stepPlus, new LinearLayout.LayoutParams(dp(34), WRAP));
+                  settingsPanel.addView(stepRow, rowLp(6));
+
+                  lockButton = pill(lock ? "Position locked" : "Position unlocked", cPill, cText, 11, 28);
+                  lockButton.setOnClickListener(v -> {
+                      tap(v);
+                      lock = !lock;
+                      saved.edit().putBoolean("lock", lock).apply();
+                      lockButton.setText(lock ? "Position locked" : "Position unlocked");
+                  });
+                  settingsPanel.addView(lockButton, rowLp(6));
+                  Button more = pill("More settings", cAccent, Color.WHITE, 11, 28);
+                  more.setOnClickListener(v -> {
+                      tap(v);
+                      openDashboard();
+                  });
+                  settingsPanel.addView(more, rowLp(6));
+                  content.addView(settingsPanel, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+                  // Big number, like the display of the calculator
+                  display = text("0", cText);
+                  display.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
+                  display.setSingleLine(true);
+                  display.setPadding(dp(8), 0, dp(8), 0);
+                  sized(display, 56, 0);
+                  content.addView(display, rowLp(6));
+
+                  // +2 +5 +10 and the custom step
+                  LinearLayout quickRow = new LinearLayout(this);
+                  final int[] fixed = {2, 5, 10, 0};
+                  for (int i = 0; i < 4; i++) {
+                      final int amount = fixed[i];
+                      quick[i] = pill(amount == 0 ? "+" + step : "+" + amount, cPill, cText, 11, 30);
+                      quick[i].setOnClickListener(v -> {
+                          tap(v);
+                          change(amount == 0 ? step : amount);
+                      });
+                      quickRow.addView(quick[i], wlp());
+                  }
+                  content.addView(quickRow, rowLp(6));
+
+                  // Undo, minus, plus
+                  LinearLayout mainRow = new LinearLayout(this);
+                  Button undoButton = pill("Undo", cOp, cAccent, 13, 34);
+                  undoButton.setOnClickListener(v -> {
+                      tap(v);
+                      undoLast();
+                  });
+                  Button minus = pill("-", cOp, cText, 17, 34);
+                  minus.setOnClickListener(v -> {
+                      tap(v);
+                      change(-1);
+                  });
+                  Button plus = pill("+", cAccent, Color.WHITE, 17, 34);
+                  plus.setOnClickListener(v -> {
+                      tap(v);
+                      change(1);
+                  });
+                  mainRow.addView(undoButton, wlp());
+                  mainRow.addView(minus, wlp());
+                  mainRow.addView(plus, wlp());
+                  content.addView(mainRow, rowLp(6));
+                  minusView = minus;
+                  plusView = plus;
+
+                  // Bottom-right corner: drag to make the window wider and taller
+                  handle = new IconView(this, IconView.RESIZE, cSub, 2 * density);
+                  handle.setOnTouchListener(resizer());
+                  sizers.add(() -> {
+                      ViewGroup.LayoutParams p = handle.getLayoutParams();
+                      p.width = dp(22);
+                      p.height = dp(22);
+                      handle.setLayoutParams(p);
+                  });
+                  LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(dp(22), dp(22));
+                  hp.gravity = Gravity.END;
+                  hp.topMargin = dp(4);
+                  content.addView(handle, hp);
+              }
+
+              private View minusView, plusView;
+
+              private void applyHeights() {
+                  for (Runnable r : sizers) r.run();
+                  renderDisplay();
+              }
+
+              private void sized(final View v, final float heightDp, final float textSp) {
+                  sizers.add(() -> {
+                      if (heightDp > 0) {
+                          ViewGroup.LayoutParams p = v.getLayoutParams();
+                          p.height = dp(heightDp * heightScale);
+                          v.setLayoutParams(p);
+                      }
+                      if (textSp > 0 && v instanceof TextView) ((TextView) v).setTextSize(ts(textSp));
+                  });
+              }
+
+              private float ts(float base) {
+                  return base * heightScale * (bigText ? 1.2f : 1f);
+              }
+
+              private int dp(float value) {
+                  return Math.round(value * density);
+              }
+
+              private GradientDrawable fill(int color, float radiusDp) {
+                  GradientDrawable d = new GradientDrawable();
+                  d.setColor(color);
+                  d.setCornerRadius(radiusDp * density);
+                  return d;
+              }
+
+              private GradientDrawable oval(int color) {
+                  GradientDrawable d = new GradientDrawable();
+                  d.setShape(GradientDrawable.OVAL);
+                  d.setColor(color);
+                  return d;
+              }
+
+              private TextView text(String value, int color) {
+                  TextView t = new TextView(this);
+                  t.setText(value);
+                  t.setTextColor(color);
+                  return t;
+              }
+
+              private Button pill(String label, int bg, int fg, float textSp, float heightDp) {
+                  Button b = new Button(this);
+                  b.setText(label);
+                  b.setAllCaps(false);
+                  b.setTextColor(fg);
+                  b.setPadding(0, 0, 0, 0);
+                  b.setMinWidth(0);
+                  b.setMinimumWidth(0);
+                  b.setMinHeight(0);
+                  b.setMinimumHeight(0);
+                  b.setBackground(fill(bg, 100));
+                  sized(b, heightDp, textSp);
+                  return b;
+              }
+
+              private IconView icon(int type) {
+                  IconView v = new IconView(this, type, cText, 2 * density);
+                  v.setBackground(oval(cCircle));
+                  sizers.add(() -> {
+                      ViewGroup.LayoutParams p = v.getLayoutParams();
+                      p.width = dp(30 * heightScale);
+                      p.height = dp(30 * heightScale);
+                      v.setLayoutParams(p);
+                  });
+                  return v;
+              }
+
+              private LinearLayout.LayoutParams wlp() {
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, WRAP, 1f);
+                  p.leftMargin = dp(3);
+                  p.rightMargin = dp(3);
+                  return p;
+              }
+
+              private LinearLayout.LayoutParams rowLp(float topDp) {
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(MATCH, WRAP);
+                  p.topMargin = dp(topDp);
+                  return p;
+              }
+
+              private void tap(View v) {
+                  if (vibrate) v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                  if (sound) v.playSoundEffect(SoundEffectConstants.CLICK);
+              }
+
+              private void toast(String message) {
+                  Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+              }
+
+              private void styleTabs() {
+                  for (int i = 0; i < 3; i++) {
+                      tabs[i].setText(names[i]);
+                      tabs[i].setBackground(i == cur ? fill(cSegSel, 100) : null);
+                  }
+              }
+
+              // ---------- window look ----------
+
+              private void applyWindow() {
+                  int a;
+                  int top;
+                  int bottom;
+                  int stroke;
+                  if (theme == 2) {
+                      a = Math.round(200 - transparency * 170f / 80f);
+                      top = Color.argb(Math.min(255, a + 30), 255, 255, 255);
+                      bottom = Color.argb(a, 225, 232, 245);
+                      stroke = Color.argb(170, 255, 255, 255);
+                  } else if (theme == 1) {
+                      a = Math.round(170 - transparency * 150f / 80f);
+                      top = Color.argb(Math.min(255, a + 40), 72, 86, 122);
+                      bottom = Color.argb(a, 20, 28, 46);
+                      stroke = Color.argb(95, 255, 255, 255);
+                  } else {
+                      a = Math.round(255 - transparency * 2.4f);
+                      top = Color.argb(a, 0, 0, 0);
+                      bottom = Color.argb(a, 0, 0, 0);
+                      stroke = Color.argb(Math.min(70, a), 255, 255, 255);
+                  }
+                  windowBg.setColors(new int[] {top, bottom});
+                  windowBg.setStroke(dp(1), stroke);
+                  windowBg.setCornerRadius(dp(collapsed ? 40 : 26));
+                  transparencyLabel.setText("Transparency: " + transparency + "%");
+              }
+
+              private void applyBlur() {
+                  if (Build.VERSION.SDK_INT >= 31) {
+                      if (theme != 0) {
+                          params.flags |= WindowManager.LayoutParams.FLAG_BLUR_BEHIND;
+                          params.setBlurBehindRadius(dp(24));
+                      } else {
+                          params.flags &= ~WindowManager.LayoutParams.FLAG_BLUR_BEHIND;
+                          params.setBlurBehindRadius(0);
+                      }
+                  }
+              }
+
+              private void setCollapsed(boolean value, boolean persist) {
+                  collapsed = value;
+                  content.setVisibility(value ? View.GONE : View.VISIBLE);
+                  bubble.setVisibility(value ? View.VISIBLE : View.GONE);
+                  box.setPadding(value ? dp(5) : dp(10), value ? dp(5) : dp(10),
+                          value ? dp(5) : dp(10), value ? dp(5) : dp(8));
+                  params.width = value ? WRAP : dp(widthDp);
+                  windowBg.setCornerRadius(dp(value ? 40 : 26));
+                  if (persist) {
+                      saved.edit().putBoolean("collapsed", value).apply();
+                      relayout();
+                  }
+              }
+
+              private void relayout() {
+                  if (box != null && box.isAttachedToWindow()) windows.updateViewLayout(box, params);
+              }
+
+              private void toggleMenu() {
+                  boolean open = menu.getVisibility() != View.VISIBLE;
+                  menu.setVisibility(open ? View.VISIBLE : View.GONE);
+                  if (open) settingsPanel.setVisibility(View.GONE);
+                  cancelReset();
+              }
+
+              private void toggleSettings() {
+                  boolean open = settingsPanel.getVisibility() != View.VISIBLE;
+                  settingsPanel.setVisibility(open ? View.VISIBLE : View.GONE);
+                  if (open) menu.setVisibility(View.GONE);
+                  relayout();
+              }
+
+              private void cancelReset() {
+                  confirmRow.setVisibility(View.GONE);
+                  menuButtons.setVisibility(View.VISIBLE);
+                  relayout();
+              }
+
+              // The save name is typed in a small window, because this floating window cannot show a keyboard
+              private void askNameAndSave() {
+                  toggleMenu();
+                  try {
+                      Intent intent = new Intent(this, NameActivity.class);
+                      intent.putExtra("total", counts[cur]);
+                      intent.putExtra("counter", names[cur]);
+                      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                      startActivity(intent);
+                  } catch (Exception e) {
+                      Saves.add(saved, "Save #" + (Saves.all(saved).length() + 1), names[cur], counts[cur]);
+                      toast("Saved " + counts[cur]);
+                  }
+              }
+
+              private void openDashboard() {
+                  try {
+                      Intent intent = new Intent(this, MainActivity.class);
+                      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                      startActivity(intent);
+                  } catch (Exception e) {
+                      toast("Open the Ellery app");
+                  }
+              }
+
+              // Fades the window after a few seconds without touching it
+              private void wake() {
+                  if (box == null) return;
+                  handler.removeCallbacks(fadeTask);
+                  box.animate().cancel();
+                  box.setAlpha(1f);
+                  if (fade) handler.postDelayed(fadeTask, 5000);
+              }
+
+              private void snapToEdge() {
+                  int screenWidth = getResources().getDisplayMetrics().widthPixels;
+                  int width = box.getWidth();
+                  final int target = (params.x + width / 2 < screenWidth / 2)
+                          ? 0 : Math.max(0, screenWidth - width);
+                  if (params.y < 0) params.y = 0;
+                  ValueAnimator animator = ValueAnimator.ofInt(params.x, target);
+                  animator.setDuration(160);
+                  animator.addUpdateListener(a -> {
+                      params.x = (Integer) a.getAnimatedValue();
+                      relayout();
+                  });
+                  animator.start();
+                  saved.edit().putInt("x", target).putInt("y", params.y).apply();
+              }
+
+              private boolean hit(View v, MotionEvent e) {
+                  if (v == null || v.getVisibility() != View.VISIBLE) return false;
+                  int[] at = new int[2];
+                  v.getLocationOnScreen(at);
+                  return e.getRawX() >= at[0] && e.getRawX() <= at[0] + v.getWidth()
+                          && e.getRawY() >= at[1] && e.getRawY() <= at[1] + v.getHeight();
+              }
+
+              // Sideways movement changes the width, up and down movement changes the height
+              private View.OnTouchListener resizer() {
+                  return new View.OnTouchListener() {
+                      private float downX, downY, startWidth, startScale;
+
+                      @Override
+                      public boolean onTouch(View v, MotionEvent e) {
+                          switch (e.getActionMasked()) {
+                              case MotionEvent.ACTION_DOWN:
+                                  downX = e.getRawX();
+                                  downY = e.getRawY();
+                                  startWidth = widthDp;
+                                  startScale = heightScale;
+                                  break;
+                              case MotionEvent.ACTION_MOVE:
+                                  widthDp = Math.max(MIN_WIDTH,
+                                          Math.min(MAX_WIDTH, startWidth + (e.getRawX() - downX) / density));
+                                  float scale = Math.max(MIN_HEIGHT, Math.min(MAX_HEIGHT,
+                                          startScale + (e.getRawY() - downY) / (density * 150f)));
+                                  params.width = dp(widthDp);
+                                  if (Math.abs(scale - heightScale) > 0.01f) {
+                                      heightScale = scale;
+                                      applyHeights();
+                                  }
+                                  relayout();
+                                  break;
+                              case MotionEvent.ACTION_UP:
+                              case MotionEvent.ACTION_CANCEL:
+                                  saved.edit().putFloat("w2", widthDp).putFloat("h2", heightScale).apply();
+                                  break;
+                          }
+                          return true;
+                      }
+                  };
+              }
+
+              // Hold and drag anywhere on the window to move it, except on plus, minus, the
+              // transparency slider and the resize corner. Taps still press buttons.
+              private class DraggableBox extends LinearLayout {
+                  private final int slop = ViewConfiguration.get(CounterService.this).getScaledTouchSlop();
+                  private float downX, downY;
+                  private int startX, startY;
+                  private boolean eligible, dragging;
+
+                  DraggableBox() {
+                      super(CounterService.this);
+                  }
+
+                  private boolean moved(MotionEvent e) {
+                      return Math.abs(e.getRawX() - downX) > slop || Math.abs(e.getRawY() - downY) > slop;
+                  }
+
+                  @Override
+                  public boolean dispatchTouchEvent(MotionEvent e) {
+                      wake();
+                      return super.dispatchTouchEvent(e);
+                  }
+
+                  @Override
+                  public boolean onInterceptTouchEvent(MotionEvent e) {
+                      switch (e.getActionMasked()) {
+                          case MotionEvent.ACTION_DOWN:
+                              downX = e.getRawX();
+                              downY = e.getRawY();
+                              startX = params.x;
+                              startY = params.y;
+                              dragging = false;
+                              eligible = !lock && !(hit(plusView, e) || hit(minusView, e)
+                                      || hit(bar, e) || hit(handle, e));
+                              break;
+                          case MotionEvent.ACTION_MOVE:
+                              if (eligible && !dragging && moved(e)) dragging = true;
+                              break;
+                      }
+                      return dragging;
+                  }
+
+                  @Override
+                  public boolean onTouchEvent(MotionEvent e) {
+                      switch (e.getActionMasked()) {
+                          case MotionEvent.ACTION_DOWN:
+                              return eligible;
+                          case MotionEvent.ACTION_MOVE:
+                              if (!eligible) return false;
+                              if (!dragging && moved(e)) dragging = true;
+                              if (dragging) {
+                                  params.x = startX + Math.round(e.getRawX() - downX);
+                                  params.y = startY + Math.round(e.getRawY() - downY);
+                                  relayout();
+                              }
+                              return true;
+                          case MotionEvent.ACTION_UP:
+                          case MotionEvent.ACTION_CANCEL:
+                              if (dragging) {
+                                  if (snap) {
+                                      snapToEdge();
+                                  } else {
+                                      saved.edit().putInt("x", params.x).putInt("y", params.y).apply();
+                                  }
+                              }
+                              dragging = false;
+                              return true;
+                      }
+                      return true;
+                  }
+              }
+
+              // Small drawn icons, so no icon files or fonts are needed
+              private static class IconView extends View {
+                  static final int EXPAND = 0, MINUS = 1, CLOSE = 2, GEAR = 3, RESIZE = 4;
+                  private final int type;
+                  private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+                  IconView(Context context, int type, int color, float strokePx) {
+                      super(context);
+                      this.type = type;
+                      paint.setColor(color);
+                      paint.setStyle(Paint.Style.STROKE);
+                      paint.setStrokeWidth(strokePx);
+                      paint.setStrokeCap(Paint.Cap.ROUND);
+                  }
+
+                  @Override
+                  protected void onDraw(Canvas c) {
+                      float w = getWidth();
+                      float h = getHeight();
+                      switch (type) {
+                          case EXPAND:
+                              c.drawLine(w * 0.32f, h * 0.68f, w * 0.68f, h * 0.32f, paint);
+                              c.drawLine(w * 0.68f, h * 0.32f, w * 0.68f, h * 0.48f, paint);
+                              c.drawLine(w * 0.68f, h * 0.32f, w * 0.52f, h * 0.32f, paint);
+                              c.drawLine(w * 0.32f, h * 0.68f, w * 0.32f, h * 0.52f, paint);
+                              c.drawLine(w * 0.32f, h * 0.68f, w * 0.48f, h * 0.68f, paint);
+                              break;
+                          case MINUS:
+                              c.drawLine(w * 0.3f, h * 0.5f, w * 0.7f, h * 0.5f, paint);
+                              break;
+                          case CLOSE:
+                              c.drawLine(w * 0.33f, h * 0.33f, w * 0.67f, h * 0.67f, paint);
+                              c.drawLine(w * 0.67f, h * 0.33f, w * 0.33f, h * 0.67f, paint);
+                              break;
+                          case GEAR:
+                              c.drawCircle(w / 2f, h / 2f, w * 0.17f, paint);
+                              for (int k = 0; k < 8; k++) {
+                                  double angle = k * Math.PI / 4;
+                                  float cos = (float) Math.cos(angle);
+                                  float sin = (float) Math.sin(angle);
+                                  c.drawLine(w / 2f + cos * w * 0.26f, h / 2f + sin * h * 0.26f,
+                                          w / 2f + cos * w * 0.34f, h / 2f + sin * h * 0.34f, paint);
+                              }
+                              break;
+                          default:
+                              c.drawLine(w * 0.9f, h * 0.4f, w * 0.4f, h * 0.9f, paint);
+                              c.drawLine(w * 0.9f, h * 0.68f, w * 0.68f, h * 0.9f, paint);
+                              break;
+                      }
+                  }
+              }
+
+              @Override
+              public void onDestroy() {
+                  handler.removeCallbacksAndMessages(null);
+                  if (saved != null && prefsListener != null) {
+                      saved.unregisterOnSharedPreferenceChangeListener(prefsListener);
+                  }
+                  if (instance == this) instance = null;
+                  if (box != null && windows != null && box.isAttachedToWindow()) {
+                      windows.removeView(box);
+                  }
+                  super.onDestroy();
+              }
+          }
+          EOF
+      - name: Build
+        run: gradle :app:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FloatingCounter-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
