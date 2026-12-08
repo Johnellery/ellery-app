@@ -1,0 +1,398 @@
+name: Build APK
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create app files
+        run: |
+          mkdir -p app/src/main/java/com/example/counter app/src/main/res/xml app/src/main/res/values
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "FloatingCounter"
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.example.counter'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.example.counter'
+                  minSdk 23
+                  targetSdk 34
+                  versionCode 9
+                  versionName '2.1'
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <application android:label="Ellery"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:launchMode="singleTop">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <activity android:name=".NameActivity" android:exported="false"
+                      android:theme="@style/TransparentWindow"
+                      android:excludeFromRecents="true"
+                      android:taskAffinity="" />
+                  <service android:name=".CounterService" android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="Ellery floating counter" />
+                  </service>
+                  <service android:name=".CounterAccessibility" android:exported="true"
+                      android:label="Ellery volume buttons"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_service" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/xml/accessibility_service.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagRequestFilterKeyEvents"
+              android:canRequestFilterKeyEvents="true"
+              android:description="@string/accessibility_description"
+              android:notificationTimeout="100" />
+          EOF
+
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="accessibility_description">Lets Ellery use your volume buttons to add and subtract. It only reads the volume buttons.</string>
+              <style name="TransparentWindow" parent="android:Theme.Material.NoActionBar">
+                  <item name="android:windowIsTranslucent">true</item>
+                  <item name="android:windowBackground">@android:color/transparent</item>
+                  <item name="android:windowAnimationStyle">@null</item>
+              </style>
+          </resources>
+          EOF
+
+          cat > app/src/main/java/com/example/counter/MainActivity.java <<'EOF'
+          package com.example.counter;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.app.DatePickerDialog;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.Switch;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.text.SimpleDateFormat;
+          import java.util.ArrayList;
+          import java.util.Calendar;
+          import java.util.Date;
+          import java.util.Iterator;
+          import java.util.LinkedHashMap;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.Map;
+
+          public class MainActivity extends Activity {
+              private static final int MATCH = LinearLayout.LayoutParams.MATCH_PARENT;
+              private static final int WRAP = LinearLayout.LayoutParams.WRAP_CONTENT;
+              private static final int REQ_CSV = 1, REQ_BACKUP = 2, REQ_RESTORE = 3;
+              private static final int CARD = Color.rgb(28, 28, 30);
+              private static final int PILL = Color.rgb(58, 58, 60);
+              private static final int SUB = Color.rgb(150, 150, 155);
+
+              private LinearLayout page;
+              private SharedPreferences prefs;
+              private float density;
+              private int accentColor;
+              private int filter; // 0 all, 1 today, 2 yesterday, 3 picked day
+              private long pickedDay;
+              private String pendingText;
+              private final SimpleDateFormat dateFormat =
+                      new SimpleDateFormat("MMM d, yyyy  h:mm a", Locale.getDefault());
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  prefs = getSharedPreferences("counter", MODE_PRIVATE);
+                  density = getResources().getDisplayMetrics().density;
+                  getWindow().setStatusBarColor(Color.BLACK);
+                  getWindow().setNavigationBarColor(Color.BLACK);
+
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.setBackgroundColor(Color.BLACK);
+                  page = new LinearLayout(this);
+                  page.setOrientation(LinearLayout.VERTICAL);
+                  page.setPadding(dp(16), dp(28), dp(16), dp(32));
+                  scroll.addView(page);
+                  setContentView(scroll);
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  build();
+              }
+
+              // ---------- page ----------
+
+              private void build() {
+                  page.removeAllViews();
+                  int[] accents = {Color.rgb(26, 127, 224), Color.rgb(46, 170, 110), Color.rgb(240, 140, 40),
+                          Color.rgb(235, 90, 150), Color.rgb(150, 100, 235)};
+                  accentColor = accents[Math.max(0, Math.min(4, prefs.getInt("accent", 0)))];
+
+                  TextView title = text("Ellery", 28, Color.WHITE);
+                  title.setTypeface(null, Typeface.BOLD);
+                  page.addView(title);
+                  page.addView(text("Your saves, counters and settings", 14, SUB));
+
+                  LinearLayout top = new LinearLayout(this);
+                  Button start = pill("Show floating counter", accentColor, Color.WHITE, 46);
+                  start.setOnClickListener(v -> startCounter());
+                  Button stop = pill("Close counter", PILL, Color.WHITE, 46);
+                  stop.setOnClickListener(v -> stopService(new Intent(this, CounterService.class)));
+                  top.addView(start, wlp(46));
+                  top.addView(stop, wlp(46));
+                  LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(MATCH, WRAP);
+                  tp.topMargin = dp(16);
+                  page.addView(top, tp);
+
+                  buildCounters();
+                  buildSettings();
+                  buildSaves();
+              }
+
+              private void buildCounters() {
+                  page.addView(heading("Counters"));
+                  LinearLayout card = card();
+                  for (int i = 0; i < 3; i++) {
+                      final int index = i;
+                      final String name = prefs.getString("n" + i, "Count " + (i + 1));
+                      int value = prefs.getInt("c" + i, i == 0 ? prefs.getInt("count", 0) : 0);
+                      LinearLayout row = new LinearLayout(this);
+                      row.setGravity(Gravity.CENTER_VERTICAL);
+                      row.addView(text(name, 16, Color.WHITE), new LinearLayout.LayoutParams(0, WRAP, 1f));
+                      row.addView(text(String.valueOf(value), 22, accentColor));
+                      Button rename = pill("Rename", PILL, Color.WHITE, 34);
+                      rename.setOnClickListener(v -> askCounterName(index, name));
+                      LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(dp(84), dp(34));
+                      rp.leftMargin = dp(12);
+                      row.addView(rename, rp);
+                      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, WRAP);
+                      if (i > 0) lp.topMargin = dp(10);
+                      card.addView(row, lp);
+                  }
+                  page.addView(card);
+              }
+
+              private void buildSettings() {
+                  page.addView(heading("Settings"));
+                  LinearLayout card = card();
+
+                  card.addView(text("Theme", 15, Color.WHITE));
+                  LinearLayout themes = new LinearLayout(this);
+                  String[] themeNames = {"Black", "Glass dark", "Glass light"};
+                  int theme = prefs.getInt("theme", 0);
+                  for (int i = 0; i < 3; i++) {
+                      final int value = i;
+                      Button b = pill(themeNames[i], i == theme ? accentColor : PILL, Color.WHITE, 36);
+                      b.setOnClickListener(v -> {
+                          prefs.edit().putInt("theme", value).apply();
+                          build();
+                      });
+                      themes.addView(b, wlp(36));
+                  }
+                  card.addView(themes, rowLp(8));
+
+                  card.addView(text("Color", 15, Color.WHITE), rowLp(14));
+                  LinearLayout colors = new LinearLayout(this);
+                  int[] accents = {Color.rgb(26, 127, 224), Color.rgb(46, 170, 110), Color.rgb(240, 140, 40),
+                          Color.rgb(235, 90, 150), Color.rgb(150, 100, 235)};
+                  int selected = prefs.getInt("accent", 0);
+                  for (int i = 0; i < 5; i++) {
+                      final int value = i;
+                      View dot = new View(this);
+                      GradientDrawable shape = new GradientDrawable();
+                      shape.setShape(GradientDrawable.OVAL);
+                      shape.setColor(accents[i]);
+                      if (i == selected) shape.setStroke(dp(3), Color.WHITE);
+                      dot.setBackground(shape);
+                      dot.setOnClickListener(v -> {
+                          prefs.edit().putInt("accent", value).apply();
+                          build();
+                      });
+                      LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(36), dp(36));
+                      dotLp.rightMargin = dp(12);
+                      colors.addView(dot, dotLp);
+                  }
+                  card.addView(colors, rowLp(8));
+
+                  toggleRow(card, "Bigger text", "bigText", false, null);
+                  toggleRow(card, "Vibrate on tap", "vibrate", true, null);
+                  toggleRow(card, "Click sound", "sound", false, null);
+                  toggleRow(card, "Snap to the screen edge", "snap", true,
+                          "The floating counter slides to the left or right edge when you let go.");
+                  toggleRow(card, "Lock position", "lock", false, null);
+                  toggleRow(card, "Fade when idle", "fade", false,
+                          "The floating counter turns see-through after a few seconds without touching it.");
+                  toggleRow(card, "Volume buttons count", "volume", false,
+                          "Volume up adds 1 and volume down subtracts 1, even with the screen off. "
+                                  + "While this is on, the volume buttons stop changing the volume.");
+                  Button access = pill("Open Accessibility settings", PILL, Color.WHITE, 38);
+                  access.setOnClickListener(v -> startActivity(
+                          new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+                  card.addView(access, rowLp(8));
+                  card.addView(text("Turn on \"Ellery volume buttons\" there. If it is greyed out, "
+                          + "open this app's info page, tap the three dots and choose Allow restricted settings.",
+                          12, SUB), rowLp(6));
+                  page.addView(card);
+              }
+
+              private void buildSaves() {
+                  page.addView(heading("Saved totals"));
+
+                  LinearLayout chips = new LinearLayout(this);
+                  String[] labels = {"All", "Today", "Yesterday",
+                          filter == 3 ? new SimpleDateFormat("MMM d", Locale.getDefault())
+                                  .format(new Date(pickedDay)) : "Pick day"};
+                  for (int i = 0; i < 4; i++) {
+                      final int value = i;
+                      Button chip = pill(labels[i], i == filter ? accentColor : PILL, Color.WHITE, 36);
+                      chip.setOnClickListener(v -> {
+                          if (value == 3) {
+                              pickDay();
+                          } else {
+                              filter = value;
+                              build();
+                          }
+                      });
+                      chips.addView(chip, wlp(36));
+                  }
+                  page.addView(chips);
+
+                  JSONArray saves = Saves.all(prefs);
+                  long[] range = range();
+                  List<Integer> shown = new ArrayList<>();
+                  for (int i = saves.length() - 1; i >= 0; i--) {
+                      JSONObject item = saves.optJSONObject(i);
+                      if (item == null) continue;
+                      long time = item.optLong("time");
+                      if (filter == 0 || (time >= range[0] && time < range[1])) shown.add(i);
+                  }
+
+                  // Totals for what is shown
+                  LinearLayout summary = card();
+                  int sum = 0;
+                  Map<String, Integer> perCounter = new LinkedHashMap<>();
+                  for (int i : shown) {
+                      JSONObject item = saves.optJSONObject(i);
+                      int total = item.optInt("total");
+                      String counter = item.optString("counter", "Counter");
+                      sum += total;
+                      Integer old = perCounter.get(counter);
+                      perCounter.put(counter, (old == null ? 0 : old) + total);
+                  }
+                  TextView big = text(sum + " total", 24, Color.WHITE);
+                  big.setTypeface(null, Typeface.BOLD);
+                  summary.addView(big);
+                  summary.addView(text(shown.size() + (shown.size() == 1 ? " save" : " saves"), 13, SUB));
+                  for (Map.Entry<String, Integer> entry : perCounter.entrySet()) {
+                      summary.addView(text(entry.getKey() + ": " + entry.getValue(), 14, accentColor), rowLp(4));
+                  }
+                  LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(MATCH, WRAP);
+                  sp.topMargin = dp(10);
+                  summary.setLayoutParams(sp);
+                  page.addView(summary);
+
+                  // Export, share, backup, restore
+                  final String csv = csvText(saves, shown);
+                  LinearLayout out = new LinearLayout(this);
+                  Button export = pill("Export CSV", PILL, Color.WHITE, 40);
+                  export.setOnClickListener(v -> {
+                      pendingText = csv;
+                      createDocument("text/csv", "counter-saves-" + stamp() + ".csv", REQ_CSV);
+                  });
+                  Button share = pill("Share", PILL, Color.WHITE, 40);
+                  share.setOnClickListener(v -> {
+                      Intent send = new Intent(Intent.ACTION_SEND);
+                      send.setType("text/plain");
+                      send.putExtra(Intent.EXTRA_SUBJECT, "Counter saves");
+                      send.putExtra(Intent.EXTRA_TEXT, csv);
+                      startActivity(Intent.createChooser(send, "Share saves"));
+                  });
+                  out.addView(export, wlp(40));
+                  out.addView(share, wlp(40));
+                  page.addView(out, rowLp(10));
+
+                  LinearLayout backup = new LinearLayout(this);
+                  Button save = pill("Backup", PILL, Color.WHITE, 40);
+                  save.setOnClickListener(v -> {
+                      pendingText = backupJson();
+                      createDocument("application/json", "counter-backup-" + stamp() + ".json", REQ_BACKUP);
+                  });
+                  Button restore = pill("Restore", PILL, Color.WHITE, 40);
+                  restore.setOnClickListener(v -> {
+                      Intent open = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                      open.addCategory(Intent.CATEGORY_OPENABLE);
+                      open.setType("*/*");
+                      startActivityForResult(open, REQ_RESTORE);
+                  });
+                  backup.addView(save, wlp(40));
+                  backup.addView(restore, wlp(40));
+                  page.addView(backup, rowLp(6));
+                  page.addView(text("Export saves what is shown above. Backup saves everything, "
+                          + "including counters and settings.", 12, SUB), rowLp(6));
+
+                  if (shown.isEmpty()) {
+                      page.addView(text(filter == 0 ? "Nothing saved yet. Open the three dots on the "
+                              + "floating counter a
